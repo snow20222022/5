@@ -1,0 +1,150 @@
+name: 每日 12:00 强制更新 moyu.jar
+
+on:
+  schedule:
+    # GitHub Actions 的 cron 按 UTC 计：UTC 04:00 = 北京时间 12:00
+    - cron: '0 4 * * *'
+  workflow_dispatch: # 也可在 Actions 页面手动立即跑一次
+
+permissions:
+  contents: write
+
+concurrency:
+  group: moyu-jar
+  cancel-in-progress: false
+
+env:
+  TZ: Asia/Shanghai
+  SOURCE_URL: https://fish.y456y.com/          # 第一个网址：摸鱼主接口，同时作为 jar 相对地址的基准
+  DECODE_PAGE: http://xn--nsr30b.cc/jm/         # 第二个网址：嗷呜接口解密（xn--nsr30b.cc = 嗷呜.cc）
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 解密配置 -> 取 spider 的 .jar -> 无条件重新下载覆盖 moyu.jar
+        run: |
+          python3 - <<'PY'
+          import base64, json, os, re, ssl, sys, urllib.parse, urllib.request
+          from datetime import datetime, timezone, timedelta
+
+          SOURCE = os.environ['SOURCE_URL']
+          DECODE = os.environ['DECODE_PAGE']
+          HOST = urllib.parse.urlsplit(DECODE).netloc          # xn--nsr30b.cc
+          UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36'
+          TIMEOUT = 30
+          CTX = ssl.create_default_context()
+
+          def http(url, data=None, headers=None):
+              h = {'User-Agent': UA, 'Accept': '*/*'}
+              h.update(headers or {})
+              req = urllib.request.Request(url, data=data, headers=h)
+              with urllib.request.urlopen(req, timeout=TIMEOUT, context=CTX) as r:
+                  return r.read(), r.geturl(), r.headers
+
+          def parse_config(raw, depth=0):
+              """从解密响应里找出含 spider 的 JSON：兼容明文 JSON、外层包裹、JSONP、base64。"""
+              txt = raw.decode('utf-8', 'ignore')
+              try:
+                  obj = json.loads(txt.strip().lstrip('\ufeff'))
+                  if isinstance(obj, dict):
+                      if 'spider' in obj:
+                          return obj
+                      for k in ('data', 'result', 'config', 'json', 'content', 'msg'):
+                          v = obj.get(k)
+                          if isinstance(v, dict) and 'spider' in v:
+                              return v
+                          if isinstance(v, str):
+                              try:
+                                  o2 = parse_config(v.encode(), depth + 1)
+                                  if o2: return o2
+                              except Exception:
+                                  pass
+              except Exception:
+                  pass
+              m = re.search(r'"spider"\s*:\s*"([^"]+)"', txt)
+              if m:
+                  return {'spider': m.group(1)}
+              if depth < 2:
+                  # 有些接口把配置以 base64 藏在响应/图片里
+                  for s in re.findall(r'[A-Za-z0-9+/=]{24,}', txt)[:3]:
+                      try:
+                          t = s.rstrip('=') + '=' * (-len(s.rstrip('=')) % 4)
+                          o2 = parse_config(base64.b64decode(t), depth + 1)
+                          if o2: return o2
+                      except Exception:
+                          pass
+              raise RuntimeError('未从解密结果中找到 spider 字段')
+
+          def decode_config():
+              q = urllib.parse.quote(SOURCE, safe='')
+              form = f'url={q}'.encode()
+              fh = {'Content-Type': 'application/x-www-form-urlencoded'}
+              tries = [
+                  ('POST', f'https://www.{HOST}/api/decode.php', form, fh),
+                  ('GET',  f'https://www.{HOST}/api/decode.php?url={q}', None, {}),
+                  ('POST', f'https://{HOST}/api/decode.php', form, fh),
+                  ('POST', DECODE, form, fh),
+                  ('POST', f'https://www.{HOST}/jm/api.php', form, fh),
+                  ('GET',  f'https://www.{HOST}/jm/api.php?url={q}', None, {}),
+                  ('GET',  SOURCE, None, {}),   # 兜底：源站本身可能就是明文/图片藏 base64
+              ]
+              errors = []
+              for method, url, data, headers in tries:
+                  try:
+                      raw, _, _ = http(url, data, headers)
+                      cfg = parse_config(raw)
+                      print(f'[decode] OK via {method} {url}')
+                      return cfg
+                  except Exception as e:
+                      errors.append(f'{method} {url}: {type(e).__name__}: {e}')
+                      print(f'[decode] skip {method} {url}: {e}')
+              raise RuntimeError('解密全部失败:\n' + '\n'.join(errors))
+
+          def jar_only(spider):
+              """只保留 .jar 结尾的地址；丢掉 ;md5;xxxxx、?md5=xxx 等后缀。"""
+              m = re.search(r'[^\s;"\']+\.jar', str(spider), re.I)
+              if not m:
+                  raise RuntimeError(f'spider 中找不到 .jar: {spider!r}')
+              return m.group(0)
+
+          cfg = decode_config()
+          spider = str(cfg['spider'])
+          jar_ref = jar_only(spider)
+          jar_url = urllib.parse.urljoin(SOURCE, jar_ref)
+          if not jar_url.startswith(('http://', 'https://')):
+              raise RuntimeError(f'jar 地址不是 http(s)，无法下载: {jar_url}')
+          print(f'[spider] {spider}')
+          print(f'[jar]    {jar_url}')
+
+          raw, final_url, _ = http(jar_url)
+          # 基本完整性校验：jar 本质是 zip，避免把错误页写成 moyu.jar
+          if len(raw) < 1024 or raw[:4] not in (b'PK\x03\x04', b'PK\x05\x06', b'PK\x07\x08'):
+              raise RuntimeError(f'下载结果不像 jar/zip（{len(raw)} bytes, url={final_url}）')
+          tmp = 'moyu.jar.tmp'
+          with open(tmp, 'wb') as f:
+              f.write(raw)
+          os.replace(tmp, 'moyu.jar')   # 无条件覆盖，不做新旧比对，不因"没变动"跳过
+
+          now = datetime.now(timezone(timedelta(hours=8))).strftime('%Y-%m-%d %H:%M:%S %Z')
+          print(f'[done] {now} 已强制更新 moyu.jar ({len(raw)} bytes) <- {jar_url}')
+          with open(os.environ.get('GITHUB_STEP_SUMMARY', '/dev/null'), 'a') as f:
+              f.write(f'### moyu.jar 已强制更新\n- 时间：{now}\n- 来源 spider：`{spider}`\n- 实际下载：`{jar_url}`\n- 大小：{len(raw)} bytes\n')
+          PY
+
+      - name: 强制提交并推送（内容没变也照常更新）
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # 时间戳文件保证每天都有可提交的变化，--allow-empty 再兜一层
+          date '+%Y-%m-%d %H:%M:%S %Z' > LAST_UPDATED.txt
+          git add -f moyu.jar LAST_UPDATED.txt
+          git commit --allow-empty -m "chore: 每日强制更新 moyu.jar ($(date '+%Y-%m-%d %H:%M'))"
+          git pull --rebase --autostash origin "$GITHUB_REF_NAME"
+          git push origin "HEAD:$GITHUB_REF_NAME"
