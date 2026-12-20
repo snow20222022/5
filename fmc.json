@@ -72,26 +72,7 @@
     "type": 4,
     "api": "http://8.134.205.252:39466/pz/sx4k.php/api.php/provide/vod/?ac=list"
   },
-  {
-    "key": "枫林影视",
-    "name": "枫林影视",
-    "type": 4,
-    "api": "http://192.129.140.23:5757/api/枫林影视?pwd=dzyyds"
-  },
-  {
-    "key": "独播库",
-    "name": "独播库",
-    "type": 4,
-    "api": "http://192.129.140.23:5757/api/独播库?do=py&pwd=dzyyds"
-  },
-  {
-    "key": "影牛",
-    "name": "影牛",
-    "type": 1,
-    "api": "https://moovie.c2v2.com/api/vod",
-    "searchable": 1,
-    "quickSearch": 1
-  },
+ 
    {
       "key": "00",
       "name": "---00---"
